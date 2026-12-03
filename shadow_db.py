@@ -5,15 +5,110 @@ from shadow_security import hash_password
 
 PROJECT_DIR = Path(__file__).resolve().parent
 DB_PATH = os.getenv("SHADOW_DB_PATH", str(PROJECT_DIR / "shadow.db"))
+DATABASE_URL = os.getenv("SHADOW_DATABASE_URL")
+POSTGRES_BACKEND = bool(DATABASE_URL)
 ALLOWED_TABLES = {"employees","projects","tasks","expenses","board_meetings","clients","audit_logs"}
 
+class PostgresConnection:
+    def __init__(self, connection):
+        self.connection = connection
+
+    def execute(self, query, parameters=()):
+        return self.connection.execute(query.replace("?", "%s"), parameters)
+
+    def commit(self):
+        self.connection.commit()
+
+    def close(self):
+        self.connection.close()
+
 def get_conn():
-    conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+    if POSTGRES_BACKEND:
+        import psycopg
+        from psycopg.rows import dict_row
+        conn = psycopg.connect(DATABASE_URL, row_factory=dict_row, prepare_threshold=None)
+        return PostgresConnection(conn)
+    conn = sqlite3.connect(DB_PATH, check_same_thread=False, timeout=30)
     conn.row_factory = sqlite3.Row
     return conn
 
 def init_db():
     conn=get_conn()
+    if POSTGRES_BACKEND:
+        conn.execute("""
+        CREATE TABLE IF NOT EXISTS users(
+          id BIGSERIAL PRIMARY KEY, full_name TEXT NOT NULL, username TEXT UNIQUE NOT NULL,
+          email TEXT NOT NULL, password_hash TEXT NOT NULL, role TEXT NOT NULL,
+          active INTEGER DEFAULT 1, created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
+          department_id BIGINT, manager_id BIGINT
+        )""")
+        conn.execute("""CREATE TABLE IF NOT EXISTS employees(
+          id BIGSERIAL PRIMARY KEY, employee_name TEXT, department TEXT, job_title TEXT,
+          work_email TEXT, created_by BIGINT, created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
+        )""")
+        conn.execute("""CREATE TABLE IF NOT EXISTS projects(
+          id BIGSERIAL PRIMARY KEY, project_name TEXT, department TEXT, owner TEXT,
+          status TEXT, created_by BIGINT, created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
+        )""")
+        conn.execute("""CREATE TABLE IF NOT EXISTS tasks(
+          id BIGSERIAL PRIMARY KEY, task_name TEXT, assignee TEXT, priority TEXT,
+          status TEXT, created_by BIGINT, created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
+        )""")
+        conn.execute("""CREATE TABLE IF NOT EXISTS expenses(
+          id BIGSERIAL PRIMARY KEY, description TEXT, department TEXT, amount DOUBLE PRECISION,
+          status TEXT, created_by BIGINT, created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
+        )""")
+        conn.execute("""CREATE TABLE IF NOT EXISTS board_meetings(
+          id BIGSERIAL PRIMARY KEY, meeting_title TEXT, meeting_date TEXT, status TEXT,
+          created_by BIGINT, created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
+        )""")
+        conn.execute("""CREATE TABLE IF NOT EXISTS clients(
+          id BIGSERIAL PRIMARY KEY, client_name TEXT, contact_email TEXT, phone TEXT,
+          status TEXT, created_by BIGINT, created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
+        )""")
+        conn.execute("""CREATE TABLE IF NOT EXISTS departments(
+          id BIGSERIAL PRIMARY KEY, name TEXT UNIQUE NOT NULL
+        )""")
+        conn.execute("""CREATE TABLE IF NOT EXISTS performance_snapshots(
+          id BIGSERIAL PRIMARY KEY, employee_id BIGINT NOT NULL, cycle TEXT NOT NULL,
+          final_score DOUBLE PRECISION NOT NULL, task_score DOUBLE PRECISION NOT NULL,
+          quality_score DOUBLE PRECISION NOT NULL, okr_score DOUBLE PRECISION NOT NULL,
+          collab_score DOUBLE PRECISION NOT NULL, bonus_points DOUBLE PRECISION NOT NULL DEFAULT 0,
+          created_by BIGINT, created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
+          UNIQUE(employee_id, cycle)
+        )""")
+        conn.execute("""CREATE TABLE IF NOT EXISTS audit_logs(
+          id BIGSERIAL PRIMARY KEY, user_id BIGINT, actor_id BIGINT, actor_role TEXT,
+          action TEXT NOT NULL, resource_type TEXT, resource_id TEXT, details TEXT,
+          details_json TEXT, created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
+        )""")
+        conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS department_id BIGINT")
+        conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS manager_id BIGINT")
+        for column, definition in [
+            ("actor_id", "BIGINT"), ("actor_role", "TEXT"), ("resource_type", "TEXT"),
+            ("resource_id", "TEXT"), ("details_json", "TEXT")
+        ]:
+            conn.execute(f"ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS {column} {definition}")
+        conn.execute("CREATE INDEX IF NOT EXISTS users_manager_id_idx ON users(manager_id)")
+        conn.execute("CREATE INDEX IF NOT EXISTS users_department_id_idx ON users(department_id)")
+        conn.execute("CREATE INDEX IF NOT EXISTS performance_cycle_idx ON performance_snapshots(cycle)")
+        conn.execute("""
+        CREATE OR REPLACE FUNCTION shadow_reject_audit_mutation()
+        RETURNS trigger AS $$
+        BEGIN
+          RAISE EXCEPTION 'Audit logs are append-only';
+        END;
+        $$ LANGUAGE plpgsql
+        """)
+        conn.execute("DROP TRIGGER IF EXISTS audit_logs_no_update ON audit_logs")
+        conn.execute("DROP TRIGGER IF EXISTS audit_logs_no_delete ON audit_logs")
+        conn.execute("""CREATE TRIGGER audit_logs_no_update BEFORE UPDATE ON audit_logs
+          FOR EACH ROW EXECUTE FUNCTION shadow_reject_audit_mutation()""")
+        conn.execute("""CREATE TRIGGER audit_logs_no_delete BEFORE DELETE ON audit_logs
+          FOR EACH ROW EXECUTE FUNCTION shadow_reject_audit_mutation()""")
+        conn.commit()
+        conn.close()
+        return
     conn.executescript("""
     CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY AUTOINCREMENT, full_name TEXT NOT NULL, username TEXT UNIQUE NOT NULL, email TEXT NOT NULL, password_hash TEXT NOT NULL, role TEXT NOT NULL, active INTEGER DEFAULT 1, created_at TEXT DEFAULT CURRENT_TIMESTAMP);
     CREATE TABLE IF NOT EXISTS employees(id INTEGER PRIMARY KEY AUTOINCREMENT, employee_name TEXT, department TEXT, job_title TEXT, work_email TEXT, created_by INTEGER, created_at TEXT DEFAULT CURRENT_TIMESTAMP);
@@ -185,6 +280,8 @@ def delete_row(table, record_id, user_id):
     log_event(user_id,"RECORD_DELETED",f"Deleted record {record_id} from {table}")
 
 def backup_database():
+    if POSTGRES_BACKEND:
+        raise RuntimeError("Use Supabase's managed backup tools for the PostgreSQL database.")
     backup_dir = PROJECT_DIR / "backups"
     backup_dir.mkdir(parents=True, exist_ok=True)
     target=str(backup_dir / f"shadow_backup_{datetime.now().strftime('%Y%m%d_%H%M%S')}.db")
@@ -195,6 +292,8 @@ def backup_database():
     return target
 
 def restore_database(source):
+    if POSTGRES_BACKEND:
+        raise RuntimeError("SQLite backup files cannot restore a PostgreSQL database. Use Supabase's managed recovery tools.")
     if not os.path.exists(source): raise FileNotFoundError(source)
     # Validate integrity and expected core tables before touching the active database.
     test=sqlite3.connect(source)

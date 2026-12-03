@@ -36,6 +36,20 @@ A Python + Streamlit company-management MVP with role-aware portals, operational
 5. Start: `streamlit run app.py`
 6. Open the local URL and use **Initial setup** to create the first administrator account. Use a unique password of at least 12 characters.
 
+## Deploy with persistent Supabase storage
+The app uses local SQLite by default for development. For cloud deployment, configure a Supabase PostgreSQL database before launching the app; the schema is initialized automatically on startup.
+
+1. Create a Supabase project and open **Connect**. Copy a PostgreSQL connection string, preferably the **Transaction pooler** URI when deploying on Streamlit Community Cloud. Require SSL.
+2. Deploy this GitHub repository from [Streamlit Community Cloud](https://share.streamlit.io/), using branch `main` and main file `app.py`.
+3. In the Streamlit app settings, add this secret and replace the value with the Supabase connection string:
+   ```toml
+   SHADOW_DATABASE_URL = "postgresql://..."
+   ```
+4. Restart the app. It should show the initial administrator setup screen; create a new administrator for the cloud database.
+5. Use Supabase's managed backup and recovery controls. The app's SQLite file backup/restore controls are intentionally unavailable when connected to PostgreSQL.
+
+Keep the connection string in Streamlit Secrets only. Never commit it, add it to GitHub Actions logs, or expose it in the repository. The deployed PostgreSQL database starts empty; the app does not import records from an existing local `shadow.db`.
+
 ## Set up reporting lines for the leaderboard
 1. Sign in as System Administrator.
 2. Open Administration → Organization structure.
@@ -63,7 +77,7 @@ The score formula currently uses the Individual Contributor weights from your sp
 ## Important limitations — do not use as-is for sensitive production data
 This is an upgraded academic/demo MVP, not a complete audited ERP. The following still require implementation and security testing: managed PostgreSQL, true row-level access policies across every module, MFA, verified password reset, rate limiting/lockout, secure file/document vault, board voting and e-signatures, payroll/accounting, leave/attendance, vendor/procurement, OKRs and risk registers, full priority-weighted KPI calculations, fairness calibration/disputes, encrypted off-site scheduled backups, restore approval workflow and monitoring.
 
-SQLite audit triggers prevent ordinary SQL updates/deletes but cannot make a local database tamper-proof against its owner. Production audit records should be forwarded to an external write-restricted logging service. Streamlit Cloud local disk is not durable storage; use managed PostgreSQL and external encrypted object storage for production data and backups. The included manual SQLite backup/restore is for local demo use only.
+Audit triggers prevent ordinary SQL updates/deletes but cannot make a database tamper-proof against its owner. Production audit records should be forwarded to an external write-restricted logging service. Streamlit Cloud local disk is not durable storage; use managed PostgreSQL and external encrypted object storage for production data and backups. The included manual SQLite backup/restore is for local demo use only.
 
 ## Roles
 Chairman, Board of Directors, Company Secretary, CEO, CFO, COO, Department Head, Manager, HR Admin, Finance Team, Approving Manager, Employee, System Administrator.

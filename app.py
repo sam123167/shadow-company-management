@@ -1,6 +1,15 @@
 import os
 import streamlit as st
-from shadow_db import init_db, get_conn, create_user, authenticate, log_event, list_rows, add_row, update_status, delete_row, backup_database, restore_database, get_scoped_leaderboard, save_performance_snapshot
+from streamlit.errors import StreamlitSecretNotFoundError
+
+try:
+    database_url = st.secrets.get("SHADOW_DATABASE_URL")
+except StreamlitSecretNotFoundError:
+    database_url = None
+if database_url:
+    os.environ["SHADOW_DATABASE_URL"] = str(database_url)
+
+from shadow_db import init_db, get_conn, create_user, authenticate, log_event, list_rows, add_row, update_status, delete_row, backup_database, restore_database, get_scoped_leaderboard, save_performance_snapshot, POSTGRES_BACKEND
 from shadow_security import ROLE_PAGES, can_access, require_role, hash_password
 
 st.set_page_config(page_title="SHADOW | Company Management", page_icon="🛡️", layout="wide")
@@ -30,6 +39,8 @@ def login_screen():
         st.subheader("One platform. Every department.")
         st.write("Governance • People • Finance • Operations • Performance • Security")
         st.info("For the first run, create the initial administrator account using the setup form.")
+        if not POSTGRES_BACKEND:
+            st.warning("Using local SQLite storage. For persistent cloud storage, configure SHADOW_DATABASE_URL with a Supabase PostgreSQL connection string.")
     with right:
         tab1, tab2 = st.tabs(["Sign in", "Initial setup"])
         with tab1:
@@ -45,7 +56,9 @@ def login_screen():
                     st.error("Invalid username or password.")
         with tab2:
             st.caption("Use this only when the database has no users.")
-            count = get_conn().execute("SELECT COUNT(*) FROM users").fetchone()[0]
+            conn = get_conn()
+            count = conn.execute("SELECT COUNT(*) AS count FROM users").fetchone()["count"]
+            conn.close()
             if count:
                 st.warning("An account already exists. Ask an administrator to create additional accounts.")
             else:
@@ -87,10 +100,11 @@ st.markdown(f'<div class="hero"><h1>{page}</h1><p>Welcome to your secure SHADOW 
 
 def metric_cards():
     conn = get_conn()
-    employees = conn.execute("SELECT COUNT(*) FROM employees").fetchone()[0]
-    projects = conn.execute("SELECT COUNT(*) FROM projects").fetchone()[0]
-    tasks = conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0]
-    expenses = conn.execute("SELECT COALESCE(SUM(amount),0) FROM expenses").fetchone()[0]
+    employees = conn.execute("SELECT COUNT(*) AS count FROM employees").fetchone()["count"]
+    projects = conn.execute("SELECT COUNT(*) AS count FROM projects").fetchone()["count"]
+    tasks = conn.execute("SELECT COUNT(*) AS count FROM tasks").fetchone()["count"]
+    expenses = conn.execute("SELECT COALESCE(SUM(amount),0) AS total FROM expenses").fetchone()["total"]
+    conn.close()
     c1,c2,c3,c4 = st.columns(4)
     c1.metric("Employees", employees)
     c2.metric("Projects", projects)
@@ -303,22 +317,25 @@ elif page == "Administration":
     st.dataframe(list_rows("audit_logs"), use_container_width=True, hide_index=True)
     st.caption("Audit rows are protected against ordinary UPDATE/DELETE statements. A database owner can still alter a local SQLite file; use external write-restricted logging for tamper-resistant production audit trails.")
     st.subheader("Database backup and recovery")
-    st.warning("Restoring a backup replaces the current database. Download a safety copy first.")
-    if st.button("Create database backup"):
-        path = backup_database()
-        st.success(f"Backup created: {path}")
-        with open(path,"rb") as f:
-            st.download_button("Download backup", f, file_name=os.path.basename(path), mime="application/octet-stream")
-    uploaded = st.file_uploader("Choose a SHADOW database backup", type=["db"])
-    confirm = st.checkbox("I understand that restoring replaces current database data.")
-    if st.button("Restore selected backup", disabled=not (uploaded and confirm)):
-        tmp = "restore_upload.db"
-        with open(tmp,"wb") as f: f.write(uploaded.getbuffer())
-        safety_copy = restore_database(tmp)
-        log_event(user["id"],"DATABASE_RESTORED",f"Database restored from uploaded backup; pre-restore safety copy: {safety_copy}",resource_type="database",resource_id="restore")
-        st.success(f"Database restored. A pre-restore safety copy was created: {safety_copy}. Please sign in again.")
-        st.session_state.user = None
-        st.rerun()
+    if POSTGRES_BACKEND:
+        st.info("This app uses Supabase PostgreSQL. Manage backups and point-in-time recovery from your Supabase project dashboard.")
+    else:
+        st.warning("Restoring a backup replaces the current database. Download a safety copy first.")
+        if st.button("Create database backup"):
+            path = backup_database()
+            st.success(f"Backup created: {path}")
+            with open(path,"rb") as f:
+                st.download_button("Download backup", f, file_name=os.path.basename(path), mime="application/octet-stream")
+        uploaded = st.file_uploader("Choose a SHADOW database backup", type=["db"])
+        confirm = st.checkbox("I understand that restoring replaces current database data.")
+        if st.button("Restore selected backup", disabled=not (uploaded and confirm)):
+            tmp = "restore_upload.db"
+            with open(tmp,"wb") as f: f.write(uploaded.getbuffer())
+            safety_copy = restore_database(tmp)
+            log_event(user["id"],"DATABASE_RESTORED",f"Database restored from uploaded backup; pre-restore safety copy: {safety_copy}",resource_type="database",resource_id="restore")
+            st.success(f"Database restored. A pre-restore safety copy was created: {safety_copy}. Please sign in again.")
+            st.session_state.user = None
+            st.rerun()
 
 st.divider()
 st.caption("SHADOW • Python + Streamlit • Starter release. Configure persistent PostgreSQL and external encrypted backups before production use.")
